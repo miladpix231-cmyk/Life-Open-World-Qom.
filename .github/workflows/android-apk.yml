@@ -3,7 +3,8 @@ name: Build Android APK
 on:
   workflow_dispatch:
   push:
-    branches: [ "main" ]
+    branches:
+      - main
 
 permissions:
   contents: read
@@ -11,41 +12,37 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-latest
+
     steps:
-      - name: Checkout repository
+      - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Set up Java 17
+      - name: Set up Java
         uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: "17"
 
-      - name: Set up Gradle 8.9
+      - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: "8.9"
 
-      - name: Extract fixed Android project
-        shell: bash
+      - name: Extract project
         run: |
-          set -euo pipefail
-          ZIP_FILE="$(find -name 'LIFE_QOM_EXPANDED_V2.zip'
-          if [ -z "$ZIP_FILE" ]; then
-            echo "Fixed project ZIP not found!"
-            exit 1
-          fi
-          mkdir -p android-project
-          unzip -q "$ZIP_FILE" -d android-project
-          test -f android-project/settings.gradle
-          test -f android-project/app/build.gradle
+          set -e
+          mkdir project
+          unzip -q LIFE_QOM_EXPANDED_V2.zip -d project
+          PROJECT_DIR=$(dirname "$(find project -name settings.gradle -print -quit)")
+          test -f "$PROJECT_DIR/app/build.gradle"
+          echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
 
-      - name: Build debug APK
-        run: gradle --no-daemon -p android-project assembleDebug
+      - name: Build APK
+        run: gradle --no-daemon -p "$PROJECT_DIR" assembleDebug
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
           name: LIFE-OPEN-WORLD-QOM-APK
-          path: android-project/app/build/outputs/apk/debug/app-debug.apk
+          path: project/**/app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error
