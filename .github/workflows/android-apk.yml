@@ -30,7 +30,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          ZIP_FILE="$(find . -maxdepth 1 -type f -name 'LifeOpenWorldQom_FixedBuild*.zip' -print -quit)"
+          ZIP_FILE="$(find -name 'LIFE_QOM_EXPANDED_V2.zip'
           if [ -z "$ZIP_FILE" ]; then
             echo "Fixed project ZIP not found!"
             exit 1
