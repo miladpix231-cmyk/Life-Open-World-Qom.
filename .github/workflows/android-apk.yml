@@ -32,7 +32,7 @@ jobs:
         run: |
           set -e
           mkdir project
-          unzip -q LIFE_QOM_EXPANDED_V2.zip -d project
+          unzip -q LIFE_QOM_V3_DEV.zip -d project
           PROJECT_DIR=$(dirname "$(find project -name settings.gradle -print -quit)")
           test -f "$PROJECT_DIR/app/build.gradle"
           echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
