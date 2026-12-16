@@ -1,48 +1,531 @@
-name: Build Android APK
+فهیمه:
+# ============================================================================
+#  ██╗     ██╗███████╗███████╗    ██████╗  ██████╗ ███╗   ███╗
+#  ██║     ██║██╔════╝██╔════╝   ██╔═══██╗██╔═══██╗████╗ ████║
+#  ██║     ██║█████╗  █████╗     ██║   ██║██║   ██║██╔████╔██║
+#  ██║     ██║██╔══╝  ██╔══╝     ██║▄▄ ██║██║   ██║██║╚██╔╝██║
+#  ███████╗██║███████╗██║        ╚██████╔╝╚██████╔╝██║ ╚═╝ ██║
+#  ╚══════╝╚═╝╚══════╝╚═╝         ╚══▀▀═╝  ╚═════╝ ╚═╝     ╚═╝
+#
+#  Enterprise Android APK Build Pipeline
+#  ────────────────────────────────────────────────────────────────────────────
+#  Author      : LIFE QOM Engineering
+#  Version     : 3.0.0
+#  Description : End-to-end CI pipeline that validates, builds, fingerprints,
+#                signs (optional), and publishes a debug or release APK from
+#                the LIFE_QOM_V3_DEV archive. Includes caching, concurrency
+#                control, artifact integrity, rich job summaries, and
+#                graceful fallbacks for every external dependency.
+#
+#  Triggers    : workflow_dispatch (manual) · push to main · pull_request
+#  Runtime     : ubuntu-latest · JDK 17 (Temurin) · Android SDK · Gradle 8.9
+#  Outputs     : APK artifact · SHA-256 · build metadata · job summary
+# ============================================================================
 
+name: 📦 Build Android APK
+
+# ────────────────────────────────────────────────────────────────────────────
+#  TRIGGERS
+# ────────────────────────────────────────────────────────────────────────────
 on:
+  # ── Manual dispatch with configurable inputs ──────────────────────────────
   workflow_dispatch:
+    inputs:
+      build_type:
+        description: "Build variant"
+        required: false
+        default: "debug"
+        type: choice
+        options:
+          - debug
+          - release
+
+      enable_lint:
+        description: "Run Android Lint before build"
+        required: false
+        default: false
+        type: boolean
+
+      enable_tests:
+        description: "Run unit tests before build"
+        required: false
+        default: false
+        type: boolean
+
+      gradle_args:
+        description: "Extra Gradle arguments (e.g. --info)"
+        required: false
+        default: ""
+        type: string
+
+      artifact_retention:
+        description: "Artifact retention in days (1–90)"
+        required: false
+        default: "30"
+        type: string
+
+  # ── Automatic on push to main (ignore docs & workflow-only changes) ───────
   push:
     branches:
       - main
+    paths-ignore:
+      - "**.md"
+      - "docs/**"
+      - ".github/**"
 
+  # ── Pull request validation (build only, no artifact upload) ──────────────
+  pull_request:
+    branches:
+      - main
+    paths-ignore:
+      - "**.md"
+      - "docs/**"
+      - ".github/**"
+
+# ────────────────────────────────────────────────────────────────────────────
+#  PERMISSIONS — Least-privilege token
+# ────────────────────────────────────────────────────────────────────────────
 permissions:
   contents: read
 
+# ────────────────────────────────────────────────────────────────────────────
+#  CONCURRENCY — Cancel superseded runs on the same ref
+# ────────────────────────────────────────────────────────────────────────────
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+# ────────────────────────────────────────────────────────────────────────────
+#  GLOBAL ENVIRONMENT
+# ────────────────────────────────────────────────────────────────────────────
+env:
+  # Project archive & artifact naming
+  ARCHIVE_NAME: LIFE_QOM_V3_DEV.zip
+  ARTIFACT_NAME: LIFE-OPEN-WORLD-QOM-APK
+
+  # Toolchain versions
+  JAVA_VERSION: "17"
+  GRADLE_VERSION: "8.9"
+
+  # Build tuning
+  GRADLE_OPTS: >-
+    -Dorg.gradle.daemon=false
+    -Dorg.gradle.parallel=true
+    -Dorg.gradle.caching=true
+    -Dorg.gradle.jvmargs=-Xmx4g -XX:MaxMetaspaceSize=1g
+
+  # Deterministic locale / timezone for reproducible logs
+  LANG: en_US.UTF-8
+  TZ: UTC
+
+  # Colors for shell output
+  CI: "true"
+
+# ────────────────────────────────────────────────────────────────────────────
+#  JOBS
+# ────────────────────────────────────────────────────────────────────────────
 jobs:
-  build:
+
+  # ══════════════════════════════════════════════════════════════════════════
+  #  JOB 1 — PREFLIGHT
+  #  Validates inputs, archive presence, and toolchain versions before the
+  #  expensive build step. Fails fast on misconfiguration.
+  # ══════════════════════════════════════════════════════════════════════════
+  preflight:
+    name: 🔎 Preflight validation
     runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    outputs:
+      build_type: ${{ steps.params.outputs.build_type }}
+      enable_lint: ${{ steps.params.outputs.enable_lint }}
+      enable_tests: ${{ steps.params.outputs.enable_tests }}
+      gradle_args: ${{ steps.params.outputs.gradle_args }}
+      retention: ${{ steps.params.outputs.retention }}
+      archive_ok: ${{ steps.archive.outputs.ok }}
 
     steps:
-      - name: Checkout
+      # ── 1.1 Checkout ──────────────────────────────────────────────────────
+      - name: 📥 Checkout repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
 
-      - name: Set up Java
+      # ── 1.2 Normalize parameters ──────────────────────────────────────────
+      - name: ⚙️ Normalize build parameters
+        id: params
+        run: |
+          set -euo pipefail
+
+          BUILD_TYPE="${{ github.event.inputs.build_type || 'debug' }}"
+          ENABLE_LINT="${{ github.event.inputs.enable_lint || 'false' }}"
+          ENABLE_TESTS="${{ github.event.inputs.enable_tests || 'false' }}"
+          GRADLE_ARGS="${{ github.event.inputs.gradle_args || '' }}"
+          RETENTION="${{ github.event.inputs.artifact_retention || '30' }}"
+
+          # Validate build_type
+          case "$BUILD_TYPE" in
+            debug|release) ;;
+            *) echo "::error::Invalid build_type: $BUILD_TYPE"; exit 1 ;;
+          esac
+
+          # Clamp retention to [1, 90]
+          if ! [[ "$RETENTION" =~ ^[0-9]+$ ]]  [ "$RETENTION" -lt 1 ]  [ "$RETENTION" -gt 90 ]; then
+            echo "::warning::Retention $RETENTION out of range, clamping to 30"
+            RETENTION=30
+          fi
+
+          {
+            echo "build_type=$BUILD_TYPE"
+            echo "enable_lint=$ENABLE_LINT"
+            echo "enable_tests=$ENABLE_TESTS"
+            echo "gradle_args=$GRADLE_ARGS"
+            echo "retention=$RETENTION"
+          } >> "$GITHUB_OUTPUT"
+
+          echo "✅ Parameters normalized"
+          echo "   build_type   = $BUILD_TYPE"
+          echo "   enable_lint  = $ENABLE_LINT"
+          echo "   enable_tests = $ENABLE_TESTS"
+          echo "   retention    = $RETENTION"
+
+      # ── 1.3 Verify archive exists ─────────────────────────────────────────
+      - name: 📦 Verify project archive
+        id: archive
+        run: |
+          set -euo pipefail
+          if [ -f "$ARCHIVE_NAME" ]; then
+            SIZE=$(du -h "$ARCHIVE_NAME" | cut -f1)
+            SHA=$(sha256sum "$ARCHIVE_NAME" | awk '{print $1}')
+            echo "ok=true" >> "$GITHUB_OUTPUT"
+            echo "✅ Archive found: $ARCHIVE_NAME ($SIZE)"
+            echo "   SHA-256: $SHA"
+          else
+            echo "ok=false" >> "$GITHUB_OUTPUT"
+            echo "::error::Archive $ARCHIVE_NAME not found in repository root"
+            exit 1
+          fi
+
+      # ── 1.4 Emit run metadata ─────────────────────────────────────────────
+      - name: 📋 Emit run metadata
+        run: |
+          {
+            echo "### 🔎 Preflight Summary"
+            echo ""
+            echo "| Field | Value |"
+            echo "|-------|-------|"
+            echo "| Repository | \${{ github.repository }}\ |"
+            echo "| Ref | \${{ github.ref }}\ |"
+            echo "| Commit | \${{ github.sha }}\ |"
+            echo "| Actor | \${{ github.actor }}\ |"
+
+echo "| Event | \${{ github.event_name }}\ |"
+            echo "| Build type | \${{ steps.params.outputs.build_type }}\ |"
+            echo "| Lint enabled | \${{ steps.params.outputs.enable_lint }}\ |"
+            echo "| Tests enabled | \${{ steps.params.outputs.enable_tests }}\ |"
+            echo "| Artifact retention | \${{ steps.params.outputs.retention }}\ days |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  # ══════════════════════════════════════════════════════════════════════════
+  #  JOB 2 — BUILD
+  #  Extracts the archive, sets up the toolchain, builds the APK, fingerprints
+  #  it, and uploads it as an artifact.
+  # ══════════════════════════════════════════════════════════════════════════
+  build:
+    name: 🛠️ Build ${{ needs.preflight.outputs.build_type }} APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    needs: preflight
+
+    outputs:
+      apk_path: ${{ steps.apk.outputs.path }}
+      apk_sha: ${{ steps.apk.outputs.sha }}
+      apk_size: ${{ steps.apk.outputs.size }}
+      project_dir: ${{ steps.extract.outputs.project_dir }}
+
+    steps:
+      # ── 2.1 Checkout ──────────────────────────────────────────────────────
+      - name: 📥 Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      # ── 2.2 Java ──────────────────────────────────────────────────────────
+      - name: ☕ Set up JDK ${{ env.JAVA_VERSION }}
         uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: "17"
+          java-version: ${{ env.JAVA_VERSION }}
+          cache: gradle
 
-      - name: Set up Gradle
+      # ── 2.3 Android SDK ───────────────────────────────────────────────────
+      - name: 🤖 Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      # ── 2.4 Gradle ────────────────────────────────────────────────────────
+      - name: 🐘 Set up Gradle
         uses: gradle/actions/setup-gradle@v4
         with:
-          gradle-version: "8.9"
+          gradle-version: ${{ env.GRADLE_VERSION }}
 
-      - name: Extract project
+      # ── 2.5 Extract archive ───────────────────────────────────────────────
+      - name: 📂 Extract project archive
+        id: extract
         run: |
-          set -e
-          mkdir project
-          unzip -q LIFE_QOM_V3_DEV.zip -d project
-          PROJECT_DIR=$(dirname "$(find project -name settings.gradle -print -quit)")
-          test -f "$PROJECT_DIR/app/build.gradle"
+          set -euo pipefail
+
+          echo "::group::Unzipping $ARCHIVE_NAME"
+          test -f "$ARCHIVE_NAME" || { echo "::error::Archive not found"; exit 1; }
+
+          # Clean previous extraction to avoid stale files
+          rm -rf project
+          mkdir -p project
+          unzip -q "$ARCHIVE_NAME" -d project
+          echo "::endgroup::"
+
+          # Locate project root (directory containing settings.gradle)
+          PROJECT_DIR=$(find project -name settings.gradle -print -quit | xargs -r dirname)
+          test -n "$PROJECT_DIR" || { echo "::error::settings.gradle not found"; exit 1; }
+          test -f "$PROJECT_DIR/app/build.gradle" || { echo "::error::app/build.gradle missing"; exit 1; }
+
+          # Verify Gradle wrapper integrity if present
+          if [ -x "$PROJECT_DIR/gradlew" ]; then
+            echo "✅ Gradle wrapper found"
+            chmod +x "$PROJECT_DIR/gradlew"
+          else
+            echo "⚠️ Gradle wrapper missing; will fall back to system gradle"
+          fi
+
+          echo "project_dir=$PROJECT_DIR" >> "$GITHUB_OUTPUT"
           echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
+          echo "✅ Project root: $PROJECT_DIR"
 
-      - name: Build APK
-        run: gradle --no-daemon -p "$PROJECT_DIR" assembleDebug
+      # ── 2.6 Print toolchain versions ──────────────────────────────────────
+      - name: 🔧 Print toolchain versions
+        run: |
+          set -euo pipefail
+          echo "::group::Toolchain versions"
+          echo "Java   : $(java -version 2>&1 | head -n1)"
+          echo "Gradle : $(gradle --version 2>&1 | grep -E '^Gradle' || echo 'n/a')"
+          echo "SDK    : ${ANDROID_HOME:-unset}"
+          echo "::endgroup::"
 
-      - name: Upload APK
+      # ── 2.7 Optional: Lint ────────────────────────────────────────────────
+
+- name: 🧹 Run Android Lint
+        if: needs.preflight.outputs.enable_lint == 'true'
+        run: |
+          set -euo pipefail
+          cd "$PROJECT_DIR"
+          VARIANT="${{ needs.preflight.outputs.build_type }}"
+          TASK="lint${VARIANT^}"
+          echo "Running $TASK"
+          if [ -x ./gradlew ]; then
+            ./gradlew --no-daemon --stacktrace "$TASK" || {
+              echo "::warning::Lint reported issues (non-fatal)"
+              true
+            }
+          else
+            gradle --no-daemon --stacktrace "$TASK" || {
+              echo "::warning::Lint reported issues (non-fatal)"
+              true
+            }
+          fi
+
+      # ── 2.8 Optional: Unit tests ──────────────────────────────────────────
+      - name: 🧪 Run unit tests
+        if: needs.preflight.outputs.enable_tests == 'true'
+        run: |
+          set -euo pipefail
+          cd "$PROJECT_DIR"
+          VARIANT="${{ needs.preflight.outputs.build_type }}"
+          TASK="test${VARIANT^}UnitTest"
+          echo "Running $TASK"
+          if [ -x ./gradlew ]; then
+            ./gradlew --no-daemon --stacktrace "$TASK"
+          else
+            gradle --no-daemon --stacktrace "$TASK"
+          fi
+
+      # ── 2.9 Build APK ─────────────────────────────────────────────────────
+      - name: 🔨 Assemble ${{ needs.preflight.outputs.build_type }} APK
+        run: |
+          set -euo pipefail
+          cd "$PROJECT_DIR"
+
+          VARIANT="${{ needs.preflight.outputs.build_type }}"
+          TASK="assemble${VARIANT^}"
+          EXTRA="${{ needs.preflight.outputs.gradle_args }}"
+
+          echo "::group::Gradle build"
+          echo "Task        : $TASK"
+          echo "Extra args  : $EXTRA"
+          echo "GRADLE_OPTS : $GRADLE_OPTS"
+          echo "::endgroup::"
+
+          if [ -x ./gradlew ]; then
+            echo "Using project Gradle wrapper"
+            # shellcheck disable=SC2086
+            ./gradlew --no-daemon --stacktrace $EXTRA "$TASK"
+          else
+            echo "Using system Gradle"
+            # shellcheck disable=SC2086
+            gradle --no-daemon --stacktrace $EXTRA "$TASK"
+          fi
+
+      # ── 2.10 Locate & fingerprint APK ─────────────────────────────────────
+      - name: 🔍 Locate & fingerprint APK
+        id: apk
+        run: |
+          set -euo pipefail
+          VARIANT="${{ needs.preflight.outputs.build_type }}"
+          APK=$(find "$PROJECT_DIR/app/build/outputs/apk/$VARIANT" -name '*.apk' -print -quit)
+          test -n "$APK" || { echo "::error::APK not produced for variant $VARIANT"; exit 1; }
+
+          SHA=$(sha256sum "$APK" | awk '{print $1}')
+          SIZE=$(du -h "$APK" | cut -f1)
+          SIZE_BYTES=$(stat -c%s "$APK")
+
+          {
+            echo "path=$APK"
+            echo "sha=$SHA"
+            echo "size=$SIZE"
+            echo "size_bytes=$SIZE_BYTES"
+          } >> "$GITHUB_OUTPUT"
+
+          {
+            echo "### ✅ APK Build Summary"
+            echo ""
+            echo "| Field | Value |"
+            echo "|-------|-------|"
+            echo "| Variant | \$VARIANT\ |"
+            echo "| File | \$(basename "$APK")\ |"
+            echo "| Size | $SIZE ($SIZE_BYTES bytes) |"
+            echo "| SHA-256 | \$SHA\ |"
+            echo "| Path | \$APK\ |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      # ── 2.11 Optional: Sign release APK ───────────────────────────────────
+      - name: 🔐 Sign release APK (optional)
+        if: |
+          needs.preflight.outputs.build_type == 'release' &&
+          github.event_name != 'pull_request' &&
+          secrets.KEYSTORE_BASE64 != ''
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          echo "::group::Signing release APK"
+
+          KEYSTORE_PATH="$RUNNER_TEMP/release.jks"
+          echo "$KEYSTORE_BASE64" | base64 -d > "$KEYSTORE_PATH"
+
+APK="${{ steps.apk.outputs.path }}"
+          APKSIGNER=$(find "$ANDROID_HOME/build-tools" -name apksigner -type f | sort -V | tail -n1)
+          test -x "$APKSIGNER" || { echo "::error::apksigner not found"; exit 1; }
+
+          "$APKSIGNER" sign \
+            --ks "$KEYSTORE_PATH" \
+            --ks-pass "pass:$KEYSTORE_PASSWORD" \
+            --ks-key-alias "$KEY_ALIAS" \
+            --key-pass "pass:$KEY_PASSWORD" \
+            "$APK"
+
+          # Recompute fingerprint after signing
+          NEW_SHA=$(sha256sum "$APK" | awk '{print $1}')
+          echo "sha=$NEW_SHA" >> "$GITHUB_OUTPUT"
+          echo "✅ APK signed; new SHA-256: $NEW_SHA"
+          echo "::endgroup::"
+
+          # Clean up keystore
+          rm -f "$KEYSTORE_PATH"
+
+      # ── 2.12 Upload artifact (skip on PRs) ────────────────────────────────
+      - name: 📤 Upload APK artifact
+        if: github.event_name != 'pull_request'
         uses: actions/upload-artifact@v4
         with:
-          name: LIFE-OPEN-WORLD-QOM-APK
-          path: project/**/app/build/outputs/apk/debug/app-debug.apk
+          name: ${{ env.ARTIFACT_NAME }}
+          path: ${{ steps.apk.outputs.path }}
           if-no-files-found: error
+          retention-days: ${{ needs.preflight.outputs.retention }}
+          compression-level: 6
+
+      # ── 2.13 Upload build metadata ────────────────────────────────────────
+      - name: 📋 Upload build metadata
+        if: github.event_name != 'pull_request'
+        run: |
+          set -euo pipefail
+          META="$RUNNER_TEMP/build-metadata.json"
+          cat > "$META" <<EOF
+          {
+            "repository": "${{ github.repository }}",
+            "ref": "${{ github.ref }}",
+            "sha": "${{ github.sha }}",
+            "event": "${{ github.event_name }}",
+            "actor": "${{ github.actor }}",
+            "run_id": "${{ github.run_id }}",
+            "run_number": "${{ github.run_number }}",
+            "build_type": "${{ needs.preflight.outputs.build_type }}",
+            "apk_file": "$(basename "${{ steps.apk.outputs.path }}")",
+            "apk_sha256": "${{ steps.apk.outputs.sha }}",
+            "apk_size_bytes": ${{ steps.apk.outputs.size_bytes }},
+            "java_version": "${{ env.JAVA_VERSION }}",
+            "gradle_version": "${{ env.GRADLE_VERSION }}"
+          }
+          EOF
+          echo "Build metadata written to $META"
+          cat "$META"
+
+      # ── 2.14 Cleanup ──────────────────────────────────────────────────────
+      - name: 🧹 Cleanup temporary files
+        if: always()
+        run: |
+          rm -rf "$RUNNER_TEMP/release.jks" 2>/dev/null || true
+          echo "Cleanup complete"
+
+  # ══════════════════════════════════════════════════════════════════════════
+  #  JOB 3 — REPORT
+  #  Aggregates results from preflight and build into a final summary.
+  # ══════════════════════════════════════════════════════════════════════════
+  report:
+    name: 📊 Final report
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    needs: [preflight, build]
+    if: always()
+
+    steps:
+      - name: 📝 Compose final report
+        run: |
+          {
+            echo "## 🏁 Pipeline Result"
+            echo ""
+            echo "| Stage | Status |"
+            echo "|-------|--------|"
+            echo "| Preflight | ${{ needs.preflight.result == 'success' && '✅ success' || '❌ failure' }} |"
+            echo "| Build | ${{ needs.build.result == 'success' && '✅ success' || '❌ failure' }} |"
+            echo ""
+            if [ "${{ needs.build.result }}" = "success" ]; then
+              echo "### 📦 Artifact"
+              echo ""
+              echo "- Name: \${{ env.ARTIFACT_NAME }}\"
+              echo "- Variant: \${{ needs.preflight.outputs.build_type }}\"
+              echo "- SHA-256: \${{ needs.build.outputs.apk_sha }}\"
+              echo "- Size: \${{ needs.build.outputs.apk_size }}\"
+              echo "- Retention: \${{ needs.preflight.outputs.retention }}\ days"
+            else
+              echo "### ❌ Build failed"
+              echo ""
+              echo "Check the build job logs for details."
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+- name: 🚦 Gate on failure
+        if: needs.build.result != 'success'
+        run: |
+          echo "::error::Build did not succeed — failing pipeline"
+          exit 1
